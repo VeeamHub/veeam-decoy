@@ -471,25 +471,26 @@ class SystemManagementTUI:
                 logger.error(f"Failed to connect to SMTP server: {str(e)}")
                 raise
 
-            # TLS
-            logger.info("Starting TLS connection")
-            self.update_popup(popup, "Establishing secure connection...")
-            try:
-                server.starttls()
-                logger.info("TLS connection established")
-            except Exception as e:
-                logger.error(f"Failed to start TLS: {str(e)}")
-                raise
+            if ((email_config['smtp_username']) != "user") and ((email_config['smtp_password']) != "pass"):
+                # TLS
+                logger.info("Starting TLS connection")
+                self.update_popup(popup, "Establishing secure connection...")
+                try:
+                    server.starttls()
+                    logger.info("TLS connection established")
+                except Exception as e:
+                    logger.error(f"Failed to start TLS: {str(e)}")
+                    raise
 
-            # Login
-            logger.info(f"Attempting to login with username: {email_config['smtp_username']}")
-            self.update_popup(popup, "Authenticating...")
-            try:
-                server.login(email_config['smtp_username'], email_config['smtp_password'])
-                logger.info("SMTP authentication successful")
-            except smtplib.SMTPAuthenticationError as e:
-                logger.error(f"Authentication failed: {str(e)}")
-                raise
+                # Login
+                logger.info(f"Attempting to login with username: {email_config['smtp_username']}")
+                self.update_popup(popup, "Authenticating...")
+                try:
+                    server.login(email_config['smtp_username'], email_config['smtp_password'])
+                    logger.info("SMTP authentication successful")
+                except smtplib.SMTPAuthenticationError as e:
+                    logger.error(f"Authentication failed: {str(e)}")
+                    raise
             
             # Envío
             logger.info("Sending email message")
