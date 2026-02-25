@@ -306,8 +306,9 @@ def send_email(config):
 
     try:
         server = smtplib.SMTP(config['smtp_server'], int(config['smtp_port']))
-        server.starttls()
-        server.login(config['smtp_username'], config['smtp_password'])
+        if ((config['smtp_username']) != "user") and ((config['smtp_password']) != "pass"):
+            server.starttls()
+            server.login(config['smtp_username'], config['smtp_password'])
         server.send_message(msg)
         server.quit()
         logging.info("Email sent successfully")
