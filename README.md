@@ -10,6 +10,7 @@ This is an **open-source** project where multiple decoys have been created for v
 - SSH
 - Remote Desktop (RDP)
 - Netbios
+- SMB
 
 And the following characteristics:
 
@@ -66,6 +67,94 @@ Then, access the TUI via SSH (port 41325) or Web Console and edit the "Decoy Con
 Appliance: Rocky Linux operating system updates must be performed according to the company's security policies or the appliance user. **It is not this project's responsibility to maintain operating system updates**.
 
 Manual: Installation must comply with company policies.
+
+# Docker Deployment
+
+> Docker support provides an additional deployment option. The existing OVA and manual Rocky Linux installation methods remain available.
+
+Veeam Decoys can be deployed as a containerized environment using Docker Compose. The Docker deployment includes VBR, VHR, VWR, VBEM, SSH, RDP, NetBIOS, and SMB decoys with centralized logging and environment-based configuration.
+
+## Requirements
+
+- Docker Engine
+- Docker Compose plugin
+- Linux host capable of exposing the required decoy ports
+
+## Quick Start
+
+Clone the repository and enter the project directory:
+
+```bash
+git clone https://github.com/VeeamHub/veeam-decoy.git
+cd veeam-decoy
+```
+
+Create the local environment configuration:
+
+```bash
+cp .env.example .env
+```
+
+Edit `.env` and configure the decoy credentials and optional email settings.
+
+> Only use simulated decoy credentials. Do not reuse production credentials.
+
+Build and start the deployment:
+
+```bash
+docker compose up -d --build
+```
+
+Check the container:
+
+```bash
+docker compose ps
+```
+
+View startup logs:
+
+```bash
+docker compose logs -f veeam
+```
+
+Stop the deployment:
+
+```bash
+docker compose down
+```
+
+## Logging
+
+The Docker deployment stores persistent telemetry under:
+
+```text
+./logs/raw.log
+./logs/events.jsonl
+```
+
+`raw.log` contains the combined service output, while `events.jsonl` provides centralized JSONL telemetry suitable for further processing or SIEM integration.
+
+## Configuration
+
+Individual decoys can be enabled or disabled through the Docker environment configuration.
+
+The default container network interface is `eth0` and can be changed using `DECOY_INTERFACE`.
+
+The real `.env` file is excluded from source control. Use `.env.example` as the deployment template.
+
+## Security
+
+The containerized services simulate authentication and protocol interactions. They are not intended to provide a real administrative environment.
+
+The deployment does not require Docker privileged mode or access to the Docker socket.
+
+Deploy honeypots on an isolated or appropriately segmented network and protect collected telemetry, particularly when authentication attempts are recorded.
+
+## Detailed Docker Documentation
+
+For the complete Docker architecture, configuration, port mappings, protocol changes, logging pipeline, validation procedures, troubleshooting, and security considerations, see:
+
+[Docker Deployment Documentation](docs/DOCKER_DEPLOYMENT.md)
 
 # Questions
 If you have any questions or if something is unclear, please don't hesitate to [create an issue](https://github.com/VeeamHub/veeam-decoy/issues) and let us know!

@@ -1,0 +1,54 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport"
+          content="width=device-width, initial-scale=1.0">
+    <title>Backup Enterprise Manager</title>
+    <link rel="stylesheet" href="style.css">
+
+
+</head>
+<body>
+    <div class="login-card">
+        <div class="topbar">
+            <div class="product">
+                Veeam Backup Enterprise Manager
+            </div>
+            <div class="subtitle">
+                Backup infrastructure management
+            </div>
+        </div>
+
+        <div class="content">
+            {{ERROR_HTML}}
+
+            <form method="post" action="/login">
+                <label>User name</label>
+                <input
+                    name="username"
+                    type="text"
+                    autocomplete="username"
+                    autofocus
+                    required>
+
+                <label>Password</label>
+                <input
+                    name="password"
+                    type="password"
+                    autocomplete="current-password"
+                    required>
+
+                <button type="submit">
+                    Sign in
+                </button>
+            </form>
+
+            <div class="footer">
+                Veeam Backup Enterprise Manager
+            </div>
+        </div>
+    </div>
+</body>
+</html>

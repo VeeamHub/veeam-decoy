@@ -1,0 +1,74 @@
+services:
+
+  veeam:
+    build:
+      context: .
+    image: veeam
+    container_name: veeam
+    environment:
+      DECOY_INTERFACE: eth0
+      ENABLE_RDP: "true"
+      ENABLE_VBR: "true"
+      ENABLE_VHR: "true"
+      ENABLE_VWR: "true"
+      ENABLE_VBEM: "true"
+      ENABLE_SSH: "true"
+      ENABLE_NETBIOS: "true"
+      ENABLE_SMB: "true"
+      NETBIOS_MAC: ${NETBIOS_MAC:-00:15:5D:4A:7C:21}
+
+      SSH_DECOY_USERNAME: ${SSH_DECOY_USERNAME:?SSH_DECOY_USERNAME is required}
+      SSH_DECOY_PASSWORD: ${SSH_DECOY_PASSWORD:?SSH_DECOY_PASSWORD is required}
+
+      # Change: provide safe SMTP defaults instead of requiring credentials.
+      # Reason: SMTP settings should not block container startup when email
+      # notifications are disabled with SMTP_ENABLED=no.
+      SMTP_ENABLED: ${SMTP_ENABLED:-no}
+      SMTP_SERVER: ${SMTP_SERVER:-localhost}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM_EMAIL: ${SMTP_FROM_EMAIL:-veeam-decoy@example.invalid}
+      SMTP_FROM_NAME: ${SMTP_FROM_NAME:-Veeam Decoy}
+      SMTP_TO_EMAIL: ${SMTP_TO_EMAIL:-security@example.invalid}
+
+      RDP_DECOY_USERNAME: ${RDP_DECOY_USERNAME:?RDP_DECOY_USERNAME is required}
+      RDP_DECOY_PASSWORD: ${RDP_DECOY_PASSWORD:?RDP_DECOY_PASSWORD is required}
+
+      VBEM_TEMPLATE_DIR: /opt/veeam-decoy/VBEM/templates
+      VBEM_DECOY_USERNAME: ${VBEM_DECOY_USERNAME:?VBEM_DECOY_USERNAME is required}
+      VBEM_DECOY_PASSWORD: ${VBEM_DECOY_PASSWORD:?VBEM_DECOY_PASSWORD is required}
+      VBEM_TCP_PORTS: 9393,9394,9397
+      VBEM_HTTP_PORTS: 9080,9399
+      VBEM_HTTPS_PORTS: 9443,6443,9398
+    ports:
+      - "2222:22"
+      - "3389:3389"
+      - "445:445"
+      - "139:139"
+      - "9393:9393"
+      - "9394:9394"
+      - "9397:9397"
+      - "9080:9080"
+      - "9399:9399"
+      - "9443:9443"
+      - "6443:6443"
+      - "9398:9398"
+      - "6160:6160"
+      # - "6180:6180"
+      - "137:137/udp"
+#      - "137:137"
+      # Publish the actual VWR listener ports used by vwr_honeypot.py.
+      # These replace the unused 6180 mapping so the repository decoy
+      # is reachable externally on the ports it really binds.
+      - "135:135"
+      - "5985:5985"
+      - "6190:6190"
+      - "6290:6290"
+      - "11731:11731"
+    volumes:
+      - ./config.template:/opt/veeam-decoy/etc/hnp/config.template:ro
+      - ./logs:/var/log/veeam
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW

@@ -1,0 +1,110 @@
+    /* <style> */
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            font-family: "Segoe UI", Arial, sans-serif;
+            background: #f4f6f7;
+            color: #253039;
+        }
+
+        header {
+            height: 62px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 0 24px;
+            background: #263238;
+            color: white;
+        }
+
+        .brand {
+            font-size: 18px;
+            font-weight: 600;
+        }
+
+        .user {
+            font-size: 13px;
+            color: #cbd4d8;
+        }
+
+        .layout {
+            display: flex;
+            min-height: calc(100vh - 62px);
+        }
+
+        aside {
+            width: 220px;
+            background: #ffffff;
+            border-right: 1px solid #dbe2e5;
+            padding-top: 18px;
+        }
+
+        .nav-item {
+            padding: 12px 22px;
+            color: #40505a;
+            font-size: 14px;
+        }
+
+        .nav-item.active {
+            border-left: 4px solid #00a63c;
+            background: #eef8f1;
+            color: #007f2e;
+            font-weight: 600;
+        }
+
+        main {
+            flex: 1;
+            padding: 30px;
+        }
+
+        h1 {
+            margin-top: 0;
+            font-size: 25px;
+            font-weight: 500;
+        }
+
+        .cards {
+            display: grid;
+            grid-template-columns:
+                repeat(auto-fit, minmax(220px, 1fr));
+            gap: 18px;
+            margin-top: 24px;
+        }
+
+        .card {
+            min-height: 145px;
+            background: white;
+            border: 1px solid #dce3e6;
+            border-radius: 6px;
+            padding: 20px;
+        }
+
+        .card-title {
+            color: #6d7a80;
+            font-size: 13px;
+            margin-bottom: 20px;
+        }
+
+        .empty {
+            color: #9aa6ab;
+            font-size: 14px;
+        }
+
+        .notice {
+            margin-top: 22px;
+            padding: 18px;
+            background: white;
+            border: 1px solid #dce3e6;
+            border-radius: 6px;
+            color: #748087;
+        }
+
+        a {
+            color: #d6dde0;
+            text-decoration: none;
+            margin-left: 18px;
+        }
+    /* </style> */

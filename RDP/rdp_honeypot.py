@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from logging.handlers import TimedRotatingFileHandler, SysLogHandler
+from logging.handlers import TimedRotatingFileHandler
 import signal
 import netifaces
 import datetime
@@ -39,7 +39,14 @@ import ipaddress
 
 RDP_PORT = 3389
 MAX_CONNECTIONS = 100
-RATE_LIMIT = 10  
+RATE_LIMIT = 10
+
+# Decoy credentials supplied by Docker Compose / .env.
+# NOTE: this lightweight RDP simulator does not implement CredSSP/NLA, so
+# mstsc will not actually submit these credentials to this Python code.
+# They are exposed here for configuration consistency and future auth handling.
+RDP_DECOY_USERNAME = os.getenv("RDP_DECOY_USERNAME", "administrator")
+RDP_DECOY_PASSWORD = os.getenv("RDP_DECOY_PASSWORD", "Veeam@2026")
 
 
 running = True
@@ -81,7 +88,7 @@ class RFC5424Formatter(logging.Formatter):
 
 file_handler.setFormatter(RFC5424Formatter())
 logging.basicConfig(level=logging.DEBUG, handlers=[file_handler])
-syslog_handler = SysLogHandler(address='/dev/log')
+syslog_handler = logging.StreamHandler()
 syslog_handler.setFormatter(RFC5424Formatter())
 logging.getLogger().addHandler(syslog_handler)
 
@@ -126,10 +133,10 @@ class SYNScanner(threading.Thread):
     def run(self):
         logging.info("Starting SYN scanner")
         filter_expression = f"tcp[tcpflags] & (tcp-syn) != 0 and dst port {RDP_PORT}"
-        
+
         for interface in self.interfaces:
             set_promiscuous_mode(interface)
-        
+
         try:
             sniff(filter=filter_expression, prn=self.detect_syn_scan, store=0, stop_filter=self.should_stop, iface=self.interfaces)
         except Exception as e:
@@ -147,7 +154,7 @@ class SYNScanner(threading.Thread):
         if IP in packet and TCP in packet:
             dst_ip = packet[IP].dst
             dst_port = packet[TCP].dport
-            
+
             if dst_ip in self.honeypot_ips and dst_port == RDP_PORT:
                 src_ip = packet[IP].src
                 event = log_event("SYN_SCAN", src_ip, packet[TCP].sport, dst_ip, dst_port)
@@ -161,13 +168,13 @@ class RDPHoneypot:
         self.server_random = os.urandom(32)
         self.rdp_version = random.choice(["5.1", "5.2", "6.0", "6.1", "7.0", "7.1", "8.0", "8.1", "10.0"])
         self.capabilities = self.generate_capabilities()
-        self.error_probability = 0.05  
+        self.error_probability = 0.05
         self.certificate = self.load_or_generate_cert()
 
     def load_or_generate_cert(self):
         cert_path = '/etc/hnp/rdp_cert.pem'
         key_path = '/etc/hnp/rdp_key.pem'
-        
+
         if os.path.exists(cert_path) and os.path.exists(key_path):
             logging.info("Loading existing certificate and key")
             with open(cert_path, 'rb') as cert_file, open(key_path, 'rb') as key_file:
@@ -219,7 +226,7 @@ class RDPHoneypot:
                 encryption_algorithm=serialization.NoEncryption()
             )
 
-            
+
             with open('/etc/hnp/rdp_cert.pem', 'wb') as cert_file, open('/etc/hnp/rdp_key.pem', 'wb') as key_file:
                 cert_file.write(cert_pem)
                 key_file.write(key_pem)
@@ -233,6 +240,30 @@ class RDPHoneypot:
             logging.error(f"Error in generate_self_signed_cert: {str(e)}")
             logging.error(traceback.format_exc())
             raise
+
+    def validate_decoy_credentials(self, username, password):
+        """
+        Validate credentials supplied by an outer authentication layer.
+
+        The current protocol simulator does not implement CredSSP/NLA, so this
+        method is not invoked by a normal mstsc login. It is provided so the
+        Compose-supplied credentials have one canonical validation path.
+        """
+        success = (
+            username == RDP_DECOY_USERNAME
+            and password == RDP_DECOY_PASSWORD
+        )
+
+        if success:
+            logging.info(
+                f"RDP_LOGIN_SUCCESS username={username}"
+            )
+        else:
+            logging.warning(
+                f"RDP_LOGIN_FAILED username={username}"
+            )
+
+        return success
 
     def generate_capabilities(self):
         return {
@@ -298,11 +329,24 @@ class RDPHoneypot:
             await self.capabilities_exchange(reader, writer, client_ip, client_port)
             logging.debug("Starting connection finalization")
             await self.connection_finalization(reader, writer, client_ip, client_port)
-            
+
             logging.debug("Starting post-connection handling")
             await self.handle_post_connection(reader, writer, client_ip, client_port)
         except ssl.SSLError as e:
             logging.error(f"SSL Error during simulation: {str(e)}")
+        except ConnectionError as e:
+            # Change: log the client disconnect once at session level.
+            # Reason: prevents every later RDP phase from logging the same closure.
+            logging.info(
+                log_event(
+                    "CLIENT_DISCONNECTED",
+                    client_ip,
+                    client_port,
+                    self.host,
+                    self.port,
+                    f"error={e}"
+                )
+            )
         except Exception as e:
             logging.error(log_event("PROTOCOL_ERROR", client_ip, client_port, self.host, self.port, f"error={str(e)}"))
             logging.error(traceback.format_exc())
@@ -313,10 +357,40 @@ class RDPHoneypot:
         logging.info(f"Finished RDP simulation for {client_ip}:{client_port}")
 
     async def connection_initiation(self, reader, writer, client_ip, client_port):
+        # data = await self.safe_read(reader, 1024, client_ip, client_port)
+        # if data is None:
+            # return
+        # logging.info(log_event("X224_CONNECTION_REQUEST", client_ip, client_port, self.host, self.port))
+
         data = await self.safe_read(reader, 1024, client_ip, client_port)
         if data is None:
             return
-        logging.info(log_event("X224_CONNECTION_REQUEST", client_ip, client_port, self.host, self.port))
+
+        # Validate basic TPKT/X.224 structure
+        if len(data) < 7:
+            return
+
+        if data[0] != 0x03 or data[1] != 0x00:
+            return
+
+        tpkt_length = int.from_bytes(data[2:4], "big")
+
+        if tpkt_length < 7 or tpkt_length > len(data):
+            return
+
+        # X.224 Connection Request TPDU
+        if data[5] != 0xE0:
+            return
+
+        logging.info(
+            log_event(
+                "X224_CONNECTION_REQUEST",
+                client_ip,
+                client_port,
+                self.host,
+                self.port
+            )
+        )
 
         response = self.create_x224_connection_confirm()
         await self.safe_write(writer, response, client_ip, client_port)
@@ -347,7 +421,7 @@ class RDPHoneypot:
         await self.safe_write(writer, response, client_ip, client_port)
         logging.info(log_event("MCS_ATTACH_USER_CONFIRM", client_ip, client_port, self.host, self.port))
 
-        for _ in range(3):  
+        for _ in range(3):
             data = await self.safe_read(reader, 1024, client_ip, client_port)
             if data is None:
                 return
@@ -451,12 +525,12 @@ class RDPHoneypot:
                 break
 
             pdu_type = self.get_pdu_type(data)
-            if pdu_type == 0x03:  
+            if pdu_type == 0x03:
                 logging.info(log_event("INPUT_EVENT", client_ip, client_port, self.host, self.port))
-                
-            elif pdu_type == 0x06:  
+
+            elif pdu_type == 0x06:
                 logging.info(log_event("SUPPRESS_OUTPUT", client_ip, client_port, self.host, self.port))
-            elif pdu_type == 0x08:  
+            elif pdu_type == 0x08:
                 logging.info(log_event("REFRESH_RECT", client_ip, client_port, self.host, self.port))
                 await self.send_fake_screen_update(writer, client_ip, client_port)
             else:
@@ -495,7 +569,7 @@ class RDPHoneypot:
         ])
 
     def create_demand_active(self):
-        capabilities = struct.pack('>IIIIIIII', 
+        capabilities = struct.pack('>IIIIIIII',
             self.capabilities['general']['protocol_version'],
             self.capabilities['general']['compression_types'],
             self.capabilities['general']['extra_flags'],
@@ -503,7 +577,7 @@ class RDPHoneypot:
             self.capabilities['bitmap']['preferred_bits_per_pixel'],
             self.capabilities['input']['input_flags'],
             self.capabilities['virtual_channel']['flags'],
-            len(self.capabilities)  
+            len(self.capabilities)
         )
         return b'\x03\x00' + struct.pack('>H', len(capabilities) + 4) + b'\x02\xf0\x80\x64' + capabilities
 
@@ -524,13 +598,13 @@ class RDPHoneypot:
 
     async def send_fake_screen_update(self, writer, client_ip, client_port):
         update_pdu = bytearray([
-            0x03, 0x00, 0x00, 0x1a,  
-            0x02, 0xf0, 0x80,        
-            0x68,                    
-            0x00, 0x01, 0x00, 0x00,  
-            0x00, 0x00, 0x00, 0x00,  
-            0x00, 0x00, 0x00, 0x00,  
-            0x00, 0x00, 0x00, 0x00   
+            0x03, 0x00, 0x00, 0x1a,
+            0x02, 0xf0, 0x80,
+            0x68,
+            0x00, 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00
         ])
         await self.safe_write(writer, update_pdu, client_ip, client_port)
         logging.info(log_event("FAKE_SCREEN_UPDATE_SENT", client_ip, client_port, self.host, self.port))
@@ -580,41 +654,91 @@ class RDPHoneypot:
 
     async def safe_read(self, reader, n, client_ip, client_port):
         try:
-            data = await asyncio.wait_for(reader.read(n), timeout=5.0)
+            data = await asyncio.wait_for(reader.read(n), timeout=10.0)
+
             if not data:
-                logging.info(f"Connection closed by client {client_ip}:{client_port}")
-                return None
+                # Change: propagate a closed RDP connection to the top-level
+                # session handler instead of returning into the next phase.
+                # Reason: continuing through later phases created duplicate
+                # CLIENT_DISCONNECTED and *_MISSING telemetry for one client.
+                raise ConnectionError("client closed connection")
+
             return data
+
         except asyncio.TimeoutError:
-            logging.info(log_event("READ_TIMEOUT", client_ip, client_port, self.host, self.port))
-        except ConnectionResetError:
-            logging.info(log_event("CONNECTION_RESET", client_ip, client_port, self.host, self.port))
+            logging.info(
+                log_event(
+                    "READ_TIMEOUT",
+                    client_ip,
+                    client_port,
+                    self.host,
+                    self.port
+                )
+            )
+            return None
+
+        except (BrokenPipeError, ConnectionResetError, asyncio.IncompleteReadError) as e:
+            # Change: terminate the current RDP session on transport failure.
+            # Reason: one disconnect should produce one session-level event.
+            raise ConnectionError(str(e)) from e
+
+        except ConnectionError:
+            # Change: allow session-level disconnects to reach
+            # rdp_protocol_simulation() instead of becoming READ_ERROR.
+            # Reason: this stops later RDP phases after the client disconnects.
+            raise
+
         except Exception as e:
-            logging.error(log_event("READ_ERROR", client_ip, client_port, self.host, self.port, f"error={str(e)}"))
-            logging.error(traceback.format_exc())
-        return None
+            logging.error(
+                log_event(
+                    "READ_ERROR",
+                    client_ip,
+                    client_port,
+                    self.host,
+                    self.port,
+                    f"error={e}"
+                )
+            )
+            return None
 
     async def safe_write(self, writer, data, client_ip, client_port):
         try:
             writer.write(data)
             await writer.drain()
-        except ConnectionResetError:
-            logging.info(log_event("CONNECTION_RESET", client_ip, client_port, self.host, self.port))
-        except BrokenPipeError:
-            logging.info(log_event("BROKEN_PIPE", client_ip, client_port, self.host, self.port))
+            return True
+
+        except (ConnectionResetError, BrokenPipeError):
+            # Change: do not log another CLIENT_DISCONNECTED from safe_write().
+            # Reason: safe_read() already records the connection closure, while
+            # failed writes after that were creating duplicate RDP telemetry.
+            return False
+
         except Exception as e:
-            logging.error(log_event("WRITE_ERROR", client_ip, client_port, self.host, self.port, f"error={str(e)}"))
-            logging.error(traceback.format_exc())
+            logging.error(
+                log_event(
+                    "WRITE_ERROR",
+                    client_ip,
+                    client_port,
+                    self.host,
+                    self.port,
+                    f"error={e}"
+                )
+            )
+            return False
+
 
 async def start_server(host, port, use_ssl=True):
     logging.info(f"Starting server on {host}:{port} with SSL: {use_ssl}")
     honeypot = RDPHoneypot(host, port)
-    
+
     if use_ssl:
-        ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS)
-        ssl_context.options &= ~ssl.OP_NO_TLSv1
-        ssl_context.options &= ~ssl.OP_NO_TLSv1_1
-        ssl_context.set_ciphers('DEFAULT')        
+        cert_file_name = None
+        key_file_name = None
+
+        ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
+        ssl_context.set_ciphers('DEFAULT')
+
         try:
             with tempfile.NamedTemporaryFile(delete=False, mode='wb') as cert_file, \
                  tempfile.NamedTemporaryFile(delete=False, mode='wb') as key_file:
@@ -633,14 +757,17 @@ async def start_server(host, port, use_ssl=True):
             logging.error(traceback.format_exc())
             return
         finally:
-            try:
-                os.unlink(cert_file_name)
-                os.unlink(key_file_name)
-            except Exception as e:
-                logging.error(f"Error removing temporary certificate files: {str(e)}")
+            for temp_name in (cert_file_name, key_file_name):
+                if temp_name and os.path.exists(temp_name):
+                    try:
+                        os.unlink(temp_name)
+                    except OSError as e:
+                        logging.warning(
+                            f"Could not remove temporary TLS file {temp_name}: {e}"
+                        )
     else:
         ssl_context = None
-    
+
     try:
         server = await asyncio.start_server(
             lambda r, w: honeypot.rdp_protocol_simulation(r, w, w.get_extra_info('peername')[0], w.get_extra_info('peername')[1]),
@@ -660,9 +787,9 @@ async def start_server(host, port, use_ssl=True):
 async def start_honeypot(interfaces, use_ssl=True):
     tasks = []
     ip_addresses = get_ip_addresses()
-    
+
     filtered_ip_addresses = {k: v for k, v in ip_addresses.items() if not v.startswith("127.")}
-    
+
     logging.info(f"Starting RDP honeypot on interfaces: {', '.join(interfaces)} with SSL: {use_ssl}")
 
     honeypot_ips = set()
@@ -671,16 +798,16 @@ async def start_honeypot(interfaces, use_ssl=True):
         if ip is None:
             logging.error(f"Could not get IP address for interface {interface}")
             continue
-        
+
         logging.info(f"Starting RDP honeypot on interface {interface} with IP {ip}")
-        
+
         honeypot_ips.add(ip)
         task = asyncio.create_task(start_server(ip, RDP_PORT, use_ssl))
         tasks.append(task)
-    
+
     syn_scanner = SYNScanner(honeypot_ips, interfaces)
     syn_scanner.start()
-    
+
     return tasks, syn_scanner
 
 def send_email(config):
@@ -698,7 +825,7 @@ def send_email(config):
     table.field_names = ["Timestamp", "Event Type", "Source", "Destination", "Additional Info"]
     table.align = "l"
     table.max_width = 30
-    
+
     for connection in new_connections:
         try:
             parts = connection.split(maxsplit=4)
@@ -707,13 +834,13 @@ def send_email(config):
             source = parts[2].split('=')[1]
             destination = parts[3].split('=')[1]
             additional_info = parts[4] if len(parts) > 4 else ""
-            
+
             table.add_row([timestamp, event_type, source, destination, additional_info])
         except Exception as e:
             logging.error(f"Error processing connection: {str(e)}. Connection data: {connection[:50]}")
             logging.error(traceback.format_exc())
             table.add_row(["Error", "Processing Error", str(e), connection[:50], ""])
-    
+
     body = f"New connections and scans in the last 5 minutes:\n\n{table}\n\nTotal events: {len(new_connections)}"
     msg.attach(MIMEText(body, 'plain', 'utf-8'))
 
@@ -733,17 +860,17 @@ def send_email(config):
 async def email_summary(config):
     global new_connections
     while running:
-        await asyncio.sleep(300)  
+        await asyncio.sleep(300)
         if new_connections:
             logging.info(f"Connections received in the last 5 minutes: {len(new_connections)}")
             if config.get('Enabled', 'No').lower() == 'yes':
                 if send_email(config):
-                    new_connections.clear()  
+                    new_connections.clear()
                 else:
                     logging.error("Failed to send email summary. Please check your SMTP configuration in /etc/hnp/config.")
             else:
                 logging.info("Email sending is disabled. Skipping email summary.")
-                new_connections.clear()  
+                new_connections.clear()
         else:
             logging.info("No new connections to report")
 
@@ -753,13 +880,13 @@ async def monitor_resources():
         mem_percent = psutil.virtual_memory().percent
         if cpu_percent > 80 or mem_percent > 80:
             logging.warning(log_event("HIGH_RESOURCE_USAGE", "N/A", "N/A", "N/A", "N/A", f"cpu={cpu_percent}% ram={mem_percent}%"))
-        await asyncio.sleep(60)  
+        await asyncio.sleep(60)
 
 def verify_config(config):
     required_sections = ['Email', 'RDP']
     required_email_keys = ['smtp_server', 'smtp_port', 'smtp_username', 'smtp_password', 'from_email', 'to_email', 'Enabled']
     required_rdp_keys = ['interfaces', 'use_ssl']
-    
+
     missing = []
 
     for section in required_sections:
@@ -813,6 +940,9 @@ async def main():
     use_ssl = rdp_config.getboolean('use_ssl', True)
     logging.info(f"Configured interfaces: {interfaces}")
     logging.info(f"Using SSL: {use_ssl}")
+    logging.info(
+        f"RDP decoy credential profile loaded: username={RDP_DECOY_USERNAME}"
+    )
 
     tasks = []
     syn_scanner = None
@@ -822,10 +952,10 @@ async def main():
     try:
         logging.info("Starting honeypot...")
         tasks, syn_scanner = await start_honeypot(interfaces, use_ssl)
-        
+
         logging.info("Setting up email task...")
         email_task = asyncio.create_task(email_summary(config['Email']))
-        
+
         logging.info("Setting up monitor task...")
         monitor_task = asyncio.create_task(monitor_resources())
 

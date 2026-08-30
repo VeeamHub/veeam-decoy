@@ -1,0 +1,103 @@
+
+    /* <style> */
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            min-height: 100vh;
+            font-family: "Segoe UI", Arial, sans-serif;
+            background:
+                linear-gradient(135deg, #eef3f5, #dfe8ec);
+            color: #243038;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .login-card {
+            width: 430px;
+            background: #ffffff;
+            border: 1px solid #d7e0e4;
+            border-radius: 8px;
+            box-shadow: 0 14px 38px rgba(0,0,0,.12);
+            overflow: hidden;
+        }
+
+        .topbar {
+            background: #00b336;
+            color: white;
+            padding: 24px 30px;
+        }
+
+        .product {
+            font-size: 24px;
+            font-weight: 600;
+        }
+
+        .subtitle {
+            margin-top: 5px;
+            opacity: .9;
+            font-size: 14px;
+        }
+
+        .content {
+            padding: 30px;
+        }
+
+        label {
+            display: block;
+            margin: 0 0 7px;
+            font-size: 13px;
+            font-weight: 600;
+        }
+
+        input {
+            width: 100%;
+            padding: 11px 12px;
+            margin-bottom: 18px;
+            border: 1px solid #bcc8ce;
+            border-radius: 4px;
+            font-size: 15px;
+            outline: none;
+        }
+
+        input:focus {
+            border-color: #00a83a;
+            box-shadow: 0 0 0 2px rgba(0,168,58,.12);
+        }
+
+        button {
+            width: 100%;
+            padding: 12px;
+            border: 0;
+            border-radius: 4px;
+            background: #00a63c;
+            color: white;
+            font-size: 15px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+
+        button:hover {
+            background: #008f34;
+        }
+
+        .error {
+            margin-bottom: 18px;
+            padding: 10px 12px;
+            border-radius: 4px;
+            background: #fff0f0;
+            border: 1px solid #e2b2b2;
+            color: #a52a2a;
+            font-size: 13px;
+        }
+
+        .footer {
+            padding-top: 22px;
+            text-align: center;
+            color: #79858b;
+            font-size: 12px;
+        }
+    /* </style> */

@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from logging.handlers import TimedRotatingFileHandler, SysLogHandler
+from logging.handlers import TimedRotatingFileHandler
 import configparser
 import netifaces
 import datetime
@@ -26,11 +26,21 @@ import hashlib
 import paramiko
 import base64
 
+logging.getLogger("paramiko").setLevel(logging.CRITICAL)
+logging.getLogger("paramiko.transport").setLevel(logging.CRITICAL)
 
 SSH_PORT = 22
 MAX_CONNECTIONS = 100
-RATE_LIMIT = 10  
-DEFAULT_SSH_BANNER = "SSH-2.0-OpenSSH_9.7" 
+RATE_LIMIT = 10
+DEFAULT_SSH_BANNER = "SSH-2.0-OpenSSH_9.7"
+
+SSH_DECOY_USERNAME = os.getenv(
+    "SSH_DECOY_USERNAME"
+)
+
+SSH_DECOY_PASSWORD = os.getenv(
+    "SSH_DECOY_PASSWORD"
+)
 
 
 running = True
@@ -72,7 +82,7 @@ class RFC5424Formatter(logging.Formatter):
 
 file_handler.setFormatter(RFC5424Formatter())
 logging.basicConfig(level=logging.DEBUG, handlers=[file_handler])
-syslog_handler = SysLogHandler(address='/dev/log')
+syslog_handler = logging.StreamHandler()
 syslog_handler.setFormatter(RFC5424Formatter())
 logging.getLogger().addHandler(syslog_handler)
 
@@ -146,14 +156,77 @@ class SSHHoneypot(paramiko.ServerInterface):
         self.event = threading.Event()
         self.random_rsa = random_rsa
         self.host_key = generate_ssh_key(self.random_rsa)
+        self.authenticated_username = None
 
     def check_channel_request(self, kind, chanid):
         if kind == 'session':
             return paramiko.OPEN_SUCCEEDED
         return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
 
+    # def check_auth_password(self, username, password):
+        # logging.info(f"Auth attempt - Username: {username}, Password: {password}")
+        # return paramiko.AUTH_FAILED
+
+    # def check_auth_password(self, username, password):
+    #     # Honeypot telemetry: capture the credentials presented to this decoy.
+    #     # Protect these logs carefully because they contain plaintext passwords.
+    #     logging.info(
+    #         f"SSH_LOGIN_ATTEMPT username={username} password={password}"
+    #     )
+
+    #     expected_username = SSH_DECOY_USERNAME
+    #     expected_password = SSH_DECOY_PASSWORD
+
+    #     # Keep the submitted username for the simulated shell.
+    #     self.authenticated_username = username
+
+    #     if (
+    #         expected_username is not None
+    #         and expected_password is not None
+    #         and username == expected_username
+    #         and password == expected_password
+    #     ):
+    #         logging.info(
+    #             f"SSH_LOGIN_SUCCESS username={username} password={password}"
+    #         )
+    #         return paramiko.AUTH_SUCCESSFUL
+
+    #     logging.warning(
+    #         f"SSH_LOGIN_FAILED username={username} password={password}"
+    #     )
+    #     return paramiko.AUTH_FAILED
+
+
     def check_auth_password(self, username, password):
-        logging.info(f"Auth attempt - Username: {username}, Password: {password}")
+        # Change: never write submitted passwords into centralized logs.
+        # Reason: retain useful authentication telemetry without storing
+        # plaintext credentials collected by the SSH decoy.
+        # Change: record the exact credentials submitted to the SSH decoy.
+        # Reason: honeypot telemetry requires visibility into attacker credential guesses.
+        logging.info(
+            f"SSH_LOGIN_ATTEMPT username={username} password={password}"
+        )
+
+        expected_username = SSH_DECOY_USERNAME
+        expected_password = SSH_DECOY_PASSWORD
+
+        # Keep the submitted username for the simulated shell.
+        self.authenticated_username = username
+
+        if (
+            expected_username is not None
+            and expected_password is not None
+            and username == expected_username
+            and password == expected_password
+        ):
+            logging.info(
+                f"SSH_LOGIN_SUCCESS username={username} password={password}"
+            )
+            return paramiko.AUTH_SUCCESSFUL
+
+        logging.warning(
+            f"SSH_LOGIN_FAILED username={username} password={password}"
+        )
         return paramiko.AUTH_FAILED
 
     def get_allowed_auths(self, username):
@@ -184,68 +257,397 @@ class SSHHoneypot(paramiko.ServerInterface):
         async with connection_semaphore:
             async with rate_limiter:
                 transport = None
+                channel = None
+
                 try:
-                    event = log_event("SSH_CONNECTION", addr[0], addr[1], self.host, self.port)
+                    event = log_event(
+                        "SSH_CONNECTION",
+                        addr[0],
+                        addr[1],
+                        self.host,
+                        self.port
+                    )
                     logging.info(event)
                     self.new_connections.append(event)
 
                     transport = paramiko.Transport(client)
                     transport.local_version = self.banner
-                    if self.random_rsa.lower() == 'yes':
-                        self.host_key = generate_ssh_key(self.random_rsa)
-                    transport.add_server_key(self.host_key)
-
-                    
                     transport.banner_timeout = 5
 
+                    if self.random_rsa.lower() == "yes":
+                        self.host_key = generate_ssh_key(self.random_rsa)
+
+                    transport.add_server_key(self.host_key)
+
+                    # A separate ServerInterface instance is used for this connection.
+                    client_server = SSHHoneypot(
+                        self.host,
+                        self.port,
+                        self.banner,
+                        self.random_rsa
+                    )
+                    client_server.host_key = self.host_key
+
                     try:
-                        await asyncio.wait_for(asyncio.to_thread(transport.start_server, server=self), timeout=10)
+                        await asyncio.wait_for(
+                            asyncio.to_thread(
+                                transport.start_server,
+                                server=client_server
+                            ),
+                            timeout=10
+                        )
                     except asyncio.TimeoutError:
-                        logging.warning(f"Timeout during SSH handshake with {addr[0]}:{addr[1]}")
+                        logging.warning(
+                            f"SSH_HANDSHAKE_TIMEOUT "
+                            f"source={addr[0]}:{addr[1]}"
+                        )
                         return
-                    except (paramiko.SSHException, EOFError) as e:
-                        logging.warning(f"SSH Exception during handshake with {addr[0]}:{addr[1]}: {str(e)}")
+                    except (paramiko.SSHException, EOFError, ConnectionResetError) as e:
+                        logging.warning(
+                            f"SSH_HANDSHAKE_FAILED "
+                            f"source={addr[0]}:{addr[1]} error={e}"
+                        )
+                        return
+                    except Exception as e:
+                        logging.error(
+                            f"SSH_ERROR source={addr[0]}:{addr[1]} error={e}"
+                        )
                         return
 
-                    
-                    if hasattr(transport, 'remote_version'):
-                        logging.info(f"Received client version: {transport.remote_version}")
+                    if transport.remote_version:
+                        logging.info(
+                            f"SSH_CLIENT_VERSION source={addr[0]}:{addr[1]} "
+                            f"version={transport.remote_version}"
+                        )
+                    else:
+                        logging.warning(
+                            f"SSH_INVALID_CLIENT source={addr[0]}:{addr[1]} "
+                            f"reason=no_valid_ssh_banner"
+                        )
+                        return
 
                     try:
-                        channel = await asyncio.wait_for(asyncio.to_thread(transport.accept), timeout=10)
+                        channel = await asyncio.wait_for(
+                            asyncio.to_thread(transport.accept),
+                            timeout=120
+                        )
                     except asyncio.TimeoutError:
-                        logging.warning(f"Timeout waiting for channel from {addr[0]}:{addr[1]}")
+                        logging.warning(
+                            f"SSH_CHANNEL_TIMEOUT source={addr[0]}:{addr[1]}"
+                        )
                         return
 
                     if channel is None:
-                        logging.warning(f"No channel opened for {addr[0]}:{addr[1]}")
+                        logging.warning(
+                            f"SSH_NO_CHANNEL source={addr[0]}:{addr[1]}"
+                        )
                         return
 
                     try:
-                        await asyncio.wait_for(asyncio.to_thread(self.event.wait), timeout=10)
+                        shell_requested = await asyncio.wait_for(
+                            asyncio.to_thread(client_server.event.wait),
+                            timeout=60
+                        )
                     except asyncio.TimeoutError:
-                        logging.warning(f"No shell request received from {addr[0]}:{addr[1]}")
+                        logging.warning(
+                            f"SSH_SHELL_TIMEOUT source={addr[0]}:{addr[1]}"
+                        )
                         return
 
-                    channel.send("Welcome to the SSH Honeypot!\r\n")
-                    channel.send("Username: ")
-                    username = (await asyncio.wait_for(asyncio.to_thread(channel.recv, 1024), timeout=10)).strip().decode('utf-8')
-                    channel.send("Password: ")
-                    password = (await asyncio.wait_for(asyncio.to_thread(channel.recv, 1024), timeout=10)).strip().decode('utf-8')
+                    if not shell_requested:
+                        logging.warning(
+                            f"SSH_NO_SHELL_REQUEST source={addr[0]}:{addr[1]}"
+                        )
+                        return
 
-                    logging.info(f"Login attempt - Username: {username}, Password: {password}")
+                    username = client_server.authenticated_username or "administrator"
+                    prompt_user = username
+                    prompt_host = "VEEAM-SERVER"
 
-                    channel.send("\r\nAuthentication failed.\r\n")
-                    await asyncio.sleep(1)
-                    channel.close()
+                    channel.send("\r\nWelcome to the Server\r\n")
+                    channel.send("Veeam Recovery Server\r\n\r\n")
 
+                    while True:
+                        channel.send(f"{prompt_user}@{prompt_host}:~$ ")
+
+                        command = await self._read_shell_command(channel)
+
+                        if command is None:
+                            break
+
+                        # logging.info(
+                            # f"SSH_COMMAND source={addr[0]}:{addr[1]} "
+                            # f"username={username} command={command}"
+                        # )
+
+                        # Change: ignore blank shell input before writing SSH command telemetry.
+                        # Reason: pressing Enter with no command should not create noisy log events.
+                        if not command.strip():
+                            continue
+
+                        logging.info(
+                            f"SSH_COMMAND source={addr[0]}:{addr[1]} "
+                            f"username={username} command={command}"
+                        )
+
+                        # Session controls.
+                        if command in ("exit", "logout", "quit"):
+                            channel.send("logout\r\n")
+                            break
+
+                        if command == "":
+                            continue
+
+                        # A few safe, simulated Linux commands.
+                        if command == "whoami":
+                            channel.send(f"{username}\r\n")
+
+                        elif command == "hostname":
+                            channel.send("VEEAM-SERVER\r\n")
+
+                        elif command == "pwd":
+                            channel.send(f"/home/{username}\r\n")
+
+                        elif command in ("ls", "ls --color=auto"):
+                            channel.send(
+                                "backup  logs  repository  scripts\r\n"
+                            )
+
+                        elif command in ("ls -l", "ls -la", "ls -al"):
+                            channel.send(
+                                "total 16\r\n"
+                                "drwxr-xr-x 2 administrator administrator 4096 Aug 28 06:10 backup\r\n"
+                                "drwxr-xr-x 2 administrator administrator 4096 Aug 28 06:20 logs\r\n"
+                                "drwxr-xr-x 2 administrator administrator 4096 Aug 28 06:15 repository\r\n"
+                                "drwxr-xr-x 2 administrator administrator 4096 Aug 28 06:25 scripts\r\n"
+                            )
+
+                        elif command == "id":
+                            channel.send(
+                                f"uid=1000({username}) gid=1000({username}) "
+                                f"groups=1000({username}),27(sudo)\r\n"
+                            )
+
+                        elif command in ("uname", "uname -s"):
+                            channel.send("Linux\r\n")
+
+                        elif command == "uname -a":
+                            channel.send(
+                                "Linux VEEAM-SERVER 5.14.0-427.el9.x86_64 "
+                                "#1 SMP PREEMPT_DYNAMIC x86_64 GNU/Linux\r\n"
+                            )
+
+                        elif command == "cat /etc/os-release":
+                            channel.send(
+                                'NAME="Rocky Linux"\r\n'
+                                'VERSION="9.4 (Blue Onyx)"\r\n'
+                                'ID="rocky"\r\n'
+                                'VERSION_ID="9.4"\r\n'
+                                'PRETTY_NAME="Rocky Linux 9.4 (Blue Onyx)"\r\n'
+                            )
+
+                        elif command == "clear":
+                            channel.send("\033[2J\033[H")
+
+                        elif command == "help":
+                            channel.send(
+                                "bash: help: no help topics match. "
+                                "Try 'help help' or 'man -k help'.\r\n"
+                            )
+
+                        # elif command == "sudo -l":
+
+                        # Change: handle any sudo-prefixed command inside the simulated shell.
+                        # Reason: sudo attempts should trigger controlled decoy behavior instead
+                        # of falling through to the generic "command not found" response.
+                        elif command == "sudo" or command.startswith("sudo "):
+                            channel.send(
+                                f"[sudo] password for {username}: "
+                            )
+                            # Deliberately do not invoke sudo or the host OS.
+                            sudo_password = await self._read_shell_command(
+                                channel,
+                                show_input=False,
+                                send_newline=True
+                            )
+                            # logging.info(
+                            #     f"SSH_SUDO_ATTEMPT source={addr[0]}:{addr[1]} "
+                            #     f"username={username} password={sudo_password}"
+                            # )
+                             # Change: record the sudo attempt without storing
+                            # the submitted password in plaintext.
+                            # logging.info(
+                                # f"SSH_SUDO_ATTEMPT source={addr[0]}:{addr[1]} "
+                                # f"username={username} "
+                                # f"password_present={bool(sudo_password)}"
+                            # )
+                            # Change: record the exact password submitted to the simulated sudo prompt.
+                            # Reason: honeypot telemetry should retain attacker credential guesses.
+                            logging.info(
+                                f"SSH_SUDO_ATTEMPT source={addr[0]}:{addr[1]} "
+                                f"username={username} password={sudo_password}"
+                            )
+                            channel.send(
+                                f"Sorry, user {username} may not run sudo "
+                                "on VEEAM-SERVER.\r\n"
+                            )
+
+                        elif command.startswith("cd "):
+                            target = command[3:].strip()
+                            if target in ("~", f"/home/{username}", "/home/administrator"):
+                                # Prompt stays intentionally simple.
+                                pass
+                            else:
+                                channel.send(
+                                    f"bash: cd: {target}: "
+                                    "No such file or directory\r\n"
+                                )
+
+                        elif command.startswith("cat "):
+                            target = command[4:].strip()
+                            channel.send(
+                                f"cat: {target}: "
+                                "No such file or directory\r\n"
+                            )
+
+                        elif command.startswith("./"):
+                            channel.send(
+                                f"bash: {command}: "
+                                "No such file or directory\r\n"
+                            )
+
+                        elif command.startswith("/"):
+                            channel.send(
+                                f"bash: {command}: "
+                                "No such file or directory\r\n"
+                            )
+
+                        else:
+                            # Genuine-looking bash error while remaining fully simulated.
+                            program = command.split()[0]
+                            channel.send(
+                                f"bash: {program}: command not found\r\n"
+                            )
+
+                except (EOFError, ConnectionResetError, BrokenPipeError):
+                    logging.info(
+                        f"SSH_CLIENT_DISCONNECTED source={addr[0]}:{addr[1]}"
+                    )
                 except Exception as e:
-                    logging.error(f"Error handling SSH client {addr[0]}:{addr[1]}: {str(e)}")
+                    logging.error(
+                        f"Error handling SSH client "
+                        f"{addr[0]}:{addr[1]}: {e}"
+                    )
                     logging.error(traceback.format_exc())
                 finally:
-                    if transport:
-                        transport.close()
-                    logging.info(f"Connection closed for {addr[0]}:{addr[1]}")
+                    try:
+                        if channel is not None:
+                            channel.close()
+                    except Exception:
+                        pass
+
+                    try:
+                        if transport is not None:
+                            transport.close()
+                    except Exception:
+                        pass
+
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+
+                    logging.info(
+                        f"Connection closed for {addr[0]}:{addr[1]}"
+                    )
+
+    async def _read_shell_command(
+        self,
+        channel,
+        show_input=True,
+        send_newline=True
+    ):
+        """
+        Read one terminal command safely.
+
+        SSH PTYs commonly deliver keystrokes in separate packets.  This method
+        buffers characters until Enter, supports Backspace and Ctrl-C, and
+        ignores common ANSI escape sequences instead of treating each byte as
+        a command.
+        """
+        buffer = ""
+        escape_sequence = False
+
+        while True:
+            data = await asyncio.to_thread(channel.recv, 1024)
+
+            if not data:
+                return None
+
+            text = data.decode("utf-8", errors="ignore")
+            index = 0
+
+            while index < len(text):
+                char = text[index]
+
+                # Ignore ANSI escape sequences such as arrow keys.
+                if char == "\x1b":
+                    escape_sequence = True
+                    index += 1
+                    continue
+
+                if escape_sequence:
+                    # ANSI sequences generally terminate with an alphabetic
+                    # character or '~'.
+                    if char.isalpha() or char == "~":
+                        escape_sequence = False
+                    index += 1
+                    continue
+
+                # Ctrl-C: cancel the current command and return an empty line.
+                if char == "\x03":
+                    if show_input:
+                        channel.send("^C")
+                    if send_newline:
+                        channel.send("\r\n")
+                    return ""
+
+                # Ctrl-D: close an empty shell, like a normal interactive shell.
+                if char == "\x04":
+                    if not buffer:
+                        channel.send("logout\r\n")
+                        return None
+                    index += 1
+                    continue
+
+                # Backspace/Delete.
+                if char in ("\x7f", "\b"):
+                    if buffer:
+                        buffer = buffer[:-1]
+                        if show_input:
+                            channel.send("\b \b")
+                    index += 1
+                    continue
+
+                # Enter. Treat CRLF as one Enter.
+                if char in ("\r", "\n"):
+                    if char == "\r" and index + 1 < len(text) and text[index + 1] == "\n":
+                        index += 1
+                    if send_newline:
+                        channel.send("\r\n")
+                    return buffer.strip()
+
+                # Ignore other control characters.
+                if ord(char) < 32:
+                    index += 1
+                    continue
+
+                buffer += char
+                if show_input:
+                    channel.send(char)
+
+                index += 1
+
 
 def get_interface_ip(interface):
     try:
@@ -319,17 +721,17 @@ def send_email(config):
 async def email_summary(config):
     global new_connections
     while running:
-        await asyncio.sleep(300)  
+        await asyncio.sleep(300)
         if new_connections:
             logging.info(f"Events received in the last 5 minutes: {len(new_connections)}")
             if config.get('Enabled', 'No').lower() == 'yes':
                 if send_email(config):
-                    new_connections.clear()  
+                    new_connections.clear()
                 else:
                     logging.error("Failed to send email summary. Please check your SMTP configuration in /etc/hnp/config.")
             else:
                 logging.info("Email sending is disabled. Skipping email summary.")
-                new_connections.clear()  
+                new_connections.clear()
         else:
             logging.info("No new events to report")
 
@@ -339,7 +741,7 @@ async def monitor_resources():
         mem_percent = psutil.virtual_memory().percent
         if cpu_percent > 80 or mem_percent > 80:
             logging.warning(f"High resource usage: CPU {cpu_percent}%, RAM {mem_percent}%")
-        await asyncio.sleep(60)  
+        await asyncio.sleep(60)
 
 def verify_config(config):
     required_sections = ['Email', 'SSH']

@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from logging.handlers import TimedRotatingFileHandler, SysLogHandler
+from logging.handlers import TimedRotatingFileHandler
 import signal
 import netifaces
 import datetime
@@ -80,7 +80,7 @@ file_handler.setFormatter(RFC5424Formatter())
 
 logging.basicConfig(level=logging.INFO, handlers=[file_handler])
 
-syslog_handler = SysLogHandler(address='/dev/log')
+syslog_handler = logging.StreamHandler()
 syslog_handler.setFormatter(RFC5424Formatter())
 logging.getLogger().addHandler(syslog_handler)
 

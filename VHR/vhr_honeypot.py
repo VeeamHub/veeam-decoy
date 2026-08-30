@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from logging.handlers import TimedRotatingFileHandler, SysLogHandler
+from logging.handlers import TimedRotatingFileHandler
 import signal
 import netifaces
 import datetime
@@ -65,7 +65,7 @@ class RFC5424Formatter(logging.Formatter):
 
 file_handler.setFormatter(RFC5424Formatter())
 logging.basicConfig(level=logging.INFO, handlers=[file_handler])
-syslog_handler = SysLogHandler(address='/dev/log')
+syslog_handler = logging.StreamHandler()
 syslog_handler.setFormatter(RFC5424Formatter())
 logging.getLogger().addHandler(syslog_handler)
 
@@ -93,10 +93,10 @@ class SYNScanner(threading.Thread):
     def run(self):
         port_filter = " or ".join([f"dst port {port}" for port in VHR_PORTS])
         filter_expression = f"tcp[tcpflags] & (tcp-syn) != 0 and ({port_filter})"
-        
+
         for interface in self.interfaces:
             set_promiscuous_mode(interface)
-        
+
         try:
             sniff(filter=filter_expression, prn=self.detect_syn_scan, store=0, stop_filter=self.should_stop, iface=self.interfaces)
         except Exception as e:
@@ -112,7 +112,7 @@ class SYNScanner(threading.Thread):
         if IP in packet and TCP in packet:
             dst_ip = packet[IP].dst
             dst_port = packet[TCP].dport
-            
+
             if dst_ip in self.honeypot_ips and dst_port in VHR_PORTS:
                 src_ip = packet[IP].src
                 event = log_event("SYN_SCAN", src_ip, packet[TCP].sport, dst_ip, dst_port)
@@ -151,15 +151,33 @@ class VHRHoneypot:
             await writer.wait_closed()
 
     def generate_vhr_response(self, data):
-        
-        if b"CONNECT" in data:
+
+        # if b"CONNECT" in data:
+            # return b"VHR_OK\r\n"
+        # elif b"STATUS" in data:
+            # return f"VHR_STATUS: ACTIVE\r\nSERVER: {self.server_name}\r\n".encode()
+        # elif b"CAPACITY" in data:
+            # return b"VHR_CAPACITY: 10TB\r\n"
+        # else:
+            #---
+            #return b"VHR_ERROR: Unknown command\r\n"
+            #---
+            #Unknown or unrelated probes should not receive a synthetic VHR banner.
+            #Staying silent avoids fingerprinting the decoy through identical replies
+            #to HTTP, SMB, LDAP, RDP, and other unrelated service-detection probes.
+            # return b""
+
+        # Match complete VHR commands instead of searching for keywords anywhere
+        # in arbitrary probe data. This prevents unrelated Nmap probes containing
+        # words like "CONNECT" from triggering valid-looking VHR responses.
+        command = data.strip().upper()
+
+        if command == b"CONNECT":
             return b"VHR_OK\r\n"
-        elif b"STATUS" in data:
+        elif command == b"STATUS":
             return f"VHR_STATUS: ACTIVE\r\nSERVER: {self.server_name}\r\n".encode()
-        elif b"CAPACITY" in data:
+        elif command == b"CAPACITY":
             return b"VHR_CAPACITY: 10TB\r\n"
-        else:
-            return b"VHR_ERROR: Unknown command\r\n"
 
 def get_interface_ip(interface):
     try:
@@ -169,11 +187,11 @@ def get_interface_ip(interface):
 
 async def start_server(host, port, server_name):
     honeypot = VHRHoneypot(host, port, server_name)
-    
+
     async def connection_handler(reader, writer):
         async with rate_limiter:
             await honeypot.handle_client(reader, writer)
-    
+
     try:
         server = await asyncio.start_server(connection_handler, host, port)
         logging.info(f'Server started on {host}:{port}')
@@ -194,11 +212,11 @@ async def start_honeypot(interfaces, server_name):
         for port in VHR_PORTS:
             task = asyncio.create_task(start_server(ip, port, server_name))
             tasks.append(task)
-    
-    
+
+
     syn_scanner = SYNScanner(honeypot_ips, interfaces)
     syn_scanner.start()
-    
+
     return tasks, syn_scanner
 
 def send_email(config):
@@ -216,7 +234,7 @@ def send_email(config):
     table.field_names = ["Timestamp", "Event Type", "Source", "Destination"]
     table.align = "l"
     table.max_width = 30
-    
+
     for connection in new_connections:
         try:
             parts = connection.split()
@@ -224,12 +242,12 @@ def send_email(config):
             event_type = parts[1]
             source = parts[2].split('=')[1]
             destination = parts[3].split('=')[1]
-            
+
             table.add_row([timestamp, event_type, source, destination])
         except Exception as e:
             logging.error(f"Error processing connection: {str(e)}. Connection data: {connection[:50]}")
             table.add_row(["Error", "Processing Error", str(e), connection[:50]])
-    
+
     body = f"New connections and scans in the last 5 minutes:\n\n{table}\n\nTotal events: {len(new_connections)}"
     msg.attach(MIMEText(body, 'plain', 'utf-8'))
 
@@ -248,17 +266,17 @@ def send_email(config):
 async def email_summary(config):
     global new_connections
     while running:
-        await asyncio.sleep(300)  
+        await asyncio.sleep(300)
         if new_connections:
             logging.info(f"Connections received in the last 5 minutes: {len(new_connections)}")
             if config.get('Enabled', 'No').lower() == 'yes':
                 if send_email(config):
-                    new_connections.clear() 
+                    new_connections.clear()
                 else:
                     logging.error("Failed to send email summary. Please check your SMTP configuration in /etc/hnp/config.")
             else:
                 logging.info("Email sending is disabled. Skipping email summary.")
-                new_connections.clear()  
+                new_connections.clear()
         else:
             logging.info("No new connections to report")
 
@@ -268,13 +286,13 @@ async def monitor_resources():
         mem_percent = psutil.virtual_memory().percent
         if cpu_percent > 80 or mem_percent > 80:
             logging.warning(f"High resource usage: CPU {cpu_percent}%, RAM {mem_percent}%")
-        await asyncio.sleep(60)  
+        await asyncio.sleep(60)
 
 def verify_config(config):
     required_sections = ['Email', 'VHR']
     required_email_keys = ['smtp_server', 'smtp_port', 'smtp_username', 'smtp_password', 'from_email', 'to_email', 'Enabled']
     required_vhr_keys = ['interfaces', 'server_name']
-    
+
     missing = []
 
     for section in required_sections:
@@ -294,13 +312,13 @@ def verify_config(config):
 def load_config():
     config = configparser.ConfigParser()
     config.read('/etc/hnp/config')
-    
+
     missing = verify_config(config)
     if missing:
         error_msg = "The configuration file /etc/hnp/config is not properly configured. The following elements are missing:\n"
         error_msg += "\n".join(missing)
         raise ConfigError(error_msg)
-    
+
     return config
 
 class ConfigError(Exception):
@@ -324,7 +342,7 @@ async def main():
     logging.info(f"Listening on ports: {', '.join(map(str, VHR_PORTS))}")
 
     tasks, syn_scanner = await start_honeypot(interfaces, server_name)
-    
+
     email_task = asyncio.create_task(email_summary(config['Email']))
     monitor_task = asyncio.create_task(monitor_resources())
 

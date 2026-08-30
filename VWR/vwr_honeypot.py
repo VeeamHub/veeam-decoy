@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from logging.handlers import TimedRotatingFileHandler, SysLogHandler
+from logging.handlers import TimedRotatingFileHandler
 import configparser
 import netifaces
 import random
@@ -23,7 +23,14 @@ from scapy.all import sniff, IP, TCP
 import subprocess
 
 
-FIXED_PORTS = [135, 139, 445, 5985, 6160, 6162, 6190, 6290, 11731]
+# FIXED_PORTS = [135, 139, 445, 5985, 6160, 6162, 6190, 6290, 11731]
+
+# Avoid ports already owned by dedicated SMB/VHR decoys in this container.
+# VWR keeps its own Windows Repository listeners without colliding with
+# SMB on 139/445 or VHR on 6160.
+# 6160/6162 belong to the VHR decoy in this container.
+FIXED_PORTS = [135, 5985, 6190, 6290, 11731]
+
 DYNAMIC_PORTS_RANGE = (49152, 65535)
 NUM_DYNAMIC_PORTS = 10
 
@@ -66,7 +73,7 @@ class RFC5424Formatter(logging.Formatter):
 
 file_handler.setFormatter(RFC5424Formatter())
 logging.basicConfig(level=logging.INFO, handlers=[file_handler])
-syslog_handler = SysLogHandler(address='/dev/log')
+syslog_handler = logging.StreamHandler()
 syslog_handler.setFormatter(RFC5424Formatter())
 logging.getLogger().addHandler(syslog_handler)
 
@@ -107,14 +114,67 @@ class VWRHoneypot:
             await writer.wait_closed()
 
     def generate_response(self, data):
-        if self.port in [135, 139, 445]:
-            return b"\x05\x00\x0b\x03\x10\x00\x00\x00\x48\x00\x00\x00"  
+        # if self.port in [135, 139, 445]:
+        #     return b"\x05\x00\x0b\x03\x10\x00\x00\x00\x48\x00\x00\x00"
+        if self.port == 135:
+            # Change: answer only DCE/RPC bind-like traffic on the RPC endpoint.
+            # Reason: HTTP, SMB, LDAP, and other unrelated probes should remain
+            # silent instead of receiving identical RPC bytes and fingerprinting the decoy.
+            if len(data) >= 3 and data[:3] == b"\x05\x00\x0b":
+                return b"\x05\x00\x0b\x03\x10\x00\x00\x00\x48\x00\x00\x00"
+
+            return b""
+        # elif self.port == 5985:
+        #     return b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Negotiate\r\n\r\n"
         elif self.port == 5985:
-            return b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Negotiate\r\n\r\n"
-        elif self.port in [6160, 6162, 6190, 6290]:
-            return f"Veeam Backup Repository Service on {self.server_name}\n".encode()
+            # Change: only return the WinRM-style 401 response to HTTP requests.
+            # Reason: binary or unrelated probes should stay silent instead of
+            # receiving the same HTTP response and exposing a decoy fingerprint.
+            request = data.lstrip().upper()
+
+            if request.startswith(
+                (b"GET ", b"POST ", b"HEAD ", b"OPTIONS ", b"PUT ", b"DELETE ")
+            ):
+                return (
+                    b"HTTP/1.1 401 Unauthorized\r\n"
+                    b"WWW-Authenticate: Negotiate\r\n"
+                    b"Content-Length: 0\r\n"
+                    b"Connection: close\r\n"
+                    b"\r\n"
+                )
+
+            return b""
+        # elif self.port in [6160, 6162, 6190, 6290]:
+            # return f"Veeam Backup Repository Service on {self.server_name}\n".encode()
+        elif self.port in [6190, 6290]:
+            # Change: respond only to an exact repository STATUS command.
+                # Reason: unrelated probes should stay silent so Nmap or other scanners
+                # cannot fingerprint the decoy from the same Veeam banner on every request.
+            command = data.strip().upper()
+
+            if command == b"STATUS":
+                return (
+                    f"Veeam Backup Repository Service on "
+                    f"{self.server_name}\n"
+                ).encode()
+
+            return b""
+        # elif self.port == 11731:
+        #     return f"Veeam Backup Transport Service on {self.server_name}\n".encode()
+
         elif self.port == 11731:
-            return f"Veeam Backup Transport Service on {self.server_name}\n".encode()
+            # Change: only answer an exact transport-service STATUS command.
+            # Reason: unrelated probes should stay silent instead of receiving
+            # the same Veeam transport banner and exposing the decoy fingerprint.
+            command = data.strip().upper()
+
+            if command == b"STATUS":
+                return (
+                    f"Veeam Backup Transport Service on "
+                    f"{self.server_name}\n"
+                ).encode()
+
+            return b""
         else:
             return f"Veeam Windows Repository Service on {self.server_name}\n".encode()
 
@@ -136,7 +196,7 @@ class SYNScanner(threading.Thread):
     def run(self):
         for interface in self.interfaces:
             set_promiscuous_mode(interface)
-        
+
         try:
             sniff(prn=self.packet_callback, store=0, stop_filter=self.should_stop, iface=self.interfaces)
         except Exception as e:
@@ -153,7 +213,7 @@ class SYNScanner(threading.Thread):
             if packet[TCP].flags == 'S':
                 dst_ip = packet[IP].dst
                 dst_port = packet[TCP].dport
-                
+
                 if dst_ip in self.honeypot_ips and dst_port in self.ports:
                     src_ip = packet[IP].src
                     event = log_event("SYN_SCAN", src_ip, packet[TCP].sport, dst_ip, dst_port)
@@ -169,17 +229,17 @@ def get_interface_ip(interface):
 def load_config():
     config = configparser.ConfigParser()
     config.read('/etc/hnp/config')
-    
+
     if 'VWR' not in config:
         raise ConfigError("The [VWR] section is missing from the configuration file")
-    
+
     vwr_config = config['VWR']
     server_name = vwr_config.get('server_name', 'VEEAM-WIN-REPO')
     interfaces = vwr_config.get('interfaces', '').split(',')
-    
+
     if not interfaces:
         raise ConfigError("No interfaces specified in the configuration file")
-    
+
     return server_name, interfaces, config['Email'] if 'Email' in config else None
 
 class ConfigError(Exception):
@@ -196,22 +256,22 @@ async def start_honeypot(server_name, interfaces):
     tasks = []
     honeypot_ips = set()
     all_ports = FIXED_PORTS + random.sample(range(*DYNAMIC_PORTS_RANGE), NUM_DYNAMIC_PORTS)
-    
+
     for interface in interfaces:
         ip = get_interface_ip(interface)
         if ip is None:
             logging.error(f"Could not get IP address for interface {interface}")
             continue
-        
+
         honeypot_ips.add(ip)
         for port in all_ports:
             task = asyncio.create_task(start_server(ip, port, server_name))
             tasks.append(task)
-    
-    
+
+
     syn_scanner = SYNScanner(honeypot_ips, interfaces, all_ports)
     syn_scanner.start()
-    
+
     return tasks, syn_scanner
 
 def send_email(config):
@@ -229,7 +289,7 @@ def send_email(config):
     table.field_names = ["Timestamp", "Event Type", "Source", "Destination"]
     table.align = "l"
     table.max_width = 30
-    
+
     for connection in new_connections:
         parts = connection.split()
         timestamp = parts[0]
@@ -237,7 +297,7 @@ def send_email(config):
         source = parts[2].split('=')[1]
         destination = parts[3].split('=')[1]
         table.add_row([timestamp, event_type, source, destination])
-    
+
     body = f"New connections and scans in the last 5 minutes:\n\n{table}\n\nTotal events: {len(new_connections)}"
     msg.attach(MIMEText(body, 'plain'))
 
@@ -256,7 +316,7 @@ def send_email(config):
 async def email_summary(config):
     global new_connections
     while running:
-        await asyncio.sleep(300)  
+        await asyncio.sleep(300)
         if new_connections:
             if config and config.get('Enabled', 'No').lower() == 'yes':
                 if send_email(config):
@@ -275,7 +335,7 @@ async def monitor_resources():
         mem_percent = psutil.virtual_memory().percent
         if cpu_percent > 80 or mem_percent > 80:
             logging.warning(f"High resource usage: CPU {cpu_percent}%, RAM {mem_percent}%")
-        await asyncio.sleep(60)  
+        await asyncio.sleep(60)
 
 async def main():
     global running

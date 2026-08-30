@@ -1,0 +1,63 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport"
+          content="width=device-width, initial-scale=1.0">
+    <title>Veeam Backup Enterprise Manager</title>
+    <link rel="stylesheet" href="dashboard.css">
+</head>
+<body>
+<header>
+    <div class="brand">
+        Veeam Backup Enterprise Manager
+    </div>
+
+    <div class="user">
+        {{USERNAME}}
+        <a href="/logout">Sign out</a>
+    </div>
+</header>
+
+<div class="layout">
+    <aside>
+        <div class="nav-item active">Dashboard</div>
+        <div class="nav-item">Jobs</div>
+        <div class="nav-item">Machines</div>
+        <div class="nav-item">Files</div>
+        <div class="nav-item">Configuration</div>
+    </aside>
+
+    <main>
+        <h1>Dashboard</h1>
+
+        <div class="cards">
+            <div class="card">
+                <div class="card-title">Backup Jobs</div>
+                <div class="empty">No data available</div>
+            </div>
+
+            <div class="card">
+                <div class="card-title">Protected VMs</div>
+                <div class="empty">No data available</div>
+            </div>
+
+            <div class="card">
+                <div class="card-title">Repositories</div>
+                <div class="empty">No data available</div>
+            </div>
+
+            <div class="card">
+                <div class="card-title">Recent Sessions</div>
+                <div class="empty">No sessions available</div>
+            </div>
+        </div>
+
+        <div class="notice">
+            Backup infrastructure information is currently unavailable.
+        </div>
+    </main>
+</div>
+</body>
+</html>

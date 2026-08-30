@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from logging.handlers import TimedRotatingFileHandler, SysLogHandler
+from logging.handlers import TimedRotatingFileHandler
 import signal
 import netifaces
 import datetime
@@ -31,16 +31,87 @@ from aiohttp import web
 import struct
 import io
 import tempfile
+import html
 from scapy.all import sniff, IP, TCP, conf
 import threading
 import subprocess
 
 
+def parse_port_list(env_name, default):
+    raw = os.getenv(env_name, default)
+
+    ports = []
+    for item in raw.split(","):
+        item = item.strip()
+
+        if not item:
+            continue
+
+        try:
+            port = int(item)
+        except ValueError:
+            raise ValueError(
+                f"{env_name} contains invalid port: {item}"
+            )
+
+        if not 1 <= port <= 65535:
+            raise ValueError(
+                f"{env_name} contains out-of-range port: {port}"
+            )
+
+        ports.append(port)
+
+    return ports
+
+
 VBEM_PORTS = {
-    "tcp": [9394, 9397, 9393],
-    "http": [9080, 9399],
-    "https": [9443, 6443, 9398]
+    "tcp": parse_port_list(
+        "VBEM_TCP_PORTS",
+        "9393,9394,9397"
+    ),
+    "http": parse_port_list(
+        "VBEM_HTTP_PORTS",
+        "9080,9399"
+    ),
+    "https": parse_port_list(
+        "VBEM_HTTPS_PORTS",
+        "9443,6443,9398"
+    ),
 }
+
+VBEM_DECOY_USERNAME = os.getenv(
+    "VBEM_DECOY_USERNAME"
+)
+
+VBEM_DECOY_PASSWORD = os.getenv(
+    "VBEM_DECOY_PASSWORD"
+)
+
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+TEMPLATE_DIR = os.getenv(
+    "VBEM_TEMPLATE_DIR",
+    os.path.join(BASE_DIR, "templates")
+)
+LOGIN_TEMPLATE = os.path.join(
+    TEMPLATE_DIR,
+    "login.html"
+)
+DASHBOARD_TEMPLATE = os.path.join(
+    TEMPLATE_DIR,
+    "dashboard.html"
+)
+
+
+def load_html_template(path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return handle.read()
+    except OSError as exc:
+        logging.error(
+            f"VBEM_TEMPLATE_ERROR path={path} error={exc}"
+        )
+        raise
 
 
 running = True
@@ -82,12 +153,12 @@ class RFC5424Formatter(logging.Formatter):
 
 file_handler.setFormatter(RFC5424Formatter())
 logging.basicConfig(level=logging.INFO, handlers=[file_handler])
-syslog_handler = SysLogHandler(address='/dev/log')
+syslog_handler = logging.StreamHandler()
 syslog_handler.setFormatter(RFC5424Formatter())
 logging.getLogger().addHandler(syslog_handler)
 
 def log_event(event_type, source_ip, source_port, dest_ip, dest_port, additional_info=None):
-    timestamp = datetime.datetime.now().isoformat()
+    timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
     message = f"{timestamp} {event_type} source={source_ip}:{source_port} destination={dest_ip}:{dest_port}"
     if additional_info:
         message += f" {additional_info}"
@@ -111,11 +182,11 @@ class SYNScanner(threading.Thread):
         all_ports = sum(VBEM_PORTS.values(), [])
         port_filter = " or ".join([f"dst port {port}" for port in all_ports])
         filter_expression = f"tcp[tcpflags] & (tcp-syn) != 0 and ({port_filter})"
-        
-        
+
+
         for interface in self.interfaces:
             set_promiscuous_mode(interface)
-        
+
         try:
             sniff(filter=filter_expression, prn=self.detect_syn_scan, store=0, stop_filter=self.should_stop, iface=self.interfaces)
         except Exception as e:
@@ -131,7 +202,7 @@ class SYNScanner(threading.Thread):
         if IP in packet and TCP in packet:
             dst_ip = packet[IP].dst
             dst_port = packet[TCP].dport
-            
+
             if dst_ip in self.honeypot_ips and dst_port in sum(VBEM_PORTS.values(), []):
                 src_ip = packet[IP].src
                 event = log_event("SYN_SCAN", src_ip, packet[TCP].sport, dst_ip, dst_port)
@@ -147,94 +218,470 @@ class VBEMHoneypot:
         self.new_connections = new_connections
 
     async def handle_tcp_client(self, reader, writer):
-        addr = writer.get_extra_info('peername')
-        event = log_event("TCP_CONNECTION", addr[0], addr[1], self.host, self.port)
+        addr = writer.get_extra_info("peername") or ("unknown", 0)
+        client_ip, client_port = addr[0], addr[1]
+
+        event = log_event(
+            "TCP_CONNECTION",
+            client_ip,
+            client_port,
+            self.host,
+            self.port
+        )
         logging.info(event)
         self.new_connections.append(event)
 
         try:
-            data = await asyncio.wait_for(reader.read(1024), timeout=10.0)
-            event = log_event("TCP_DATA_RECEIVED", addr[0], addr[1], self.host, self.port)
-            logging.info(f"{event} data={data.hex()}")
+            data = await asyncio.wait_for(
+                reader.read(4096),
+                timeout=10.0
+            )
 
-            response = b"Veeam Backup Enterprise Manager Service\n"
-            writer.write(response)
-            await writer.drain()
+            if not data:
+                logging.info(
+                    log_event(
+                        "CLIENT_DISCONNECTED",
+                        client_ip,
+                        client_port,
+                        self.host,
+                        self.port
+                    )
+                )
+                return
+
+            # Limit logged payload size so scanners cannot flood logs.
+            payload = data[:512].hex()
+            logging.info(
+                log_event(
+                    "TCP_DATA_RECEIVED",
+                    client_ip,
+                    client_port,
+                    self.host,
+                    self.port,
+                    f"bytes={len(data)} data={payload}"
+                )
+            )
+
+            # response = (
+                # b"Veeam Backup Enterprise Manager Service\r\n"
+            # )
+            # writer.write(response)
+            # await writer.drain()
+
         except asyncio.TimeoutError:
-            event = log_event("TCP_TIMEOUT", addr[0], addr[1], self.host, self.port)
-            logging.info(event)
-        except Exception as e:
-            event = log_event("TCP_ERROR", addr[0], addr[1], self.host, self.port)
-            logging.error(f"{event} error={str(e)}")
+            logging.info(
+                log_event(
+                    "TCP_READ_TIMEOUT",
+                    client_ip,
+                    client_port,
+                    self.host,
+                    self.port
+                )
+            )
+
+        except (ConnectionResetError, BrokenPipeError) as exc:
+            logging.info(
+                log_event(
+                    "CLIENT_DISCONNECTED",
+                    client_ip,
+                    client_port,
+                    self.host,
+                    self.port,
+                    f"error={exc}"
+                )
+            )
+
+        except Exception as exc:
+            logging.error(
+                log_event(
+                    "TCP_ERROR",
+                    client_ip,
+                    client_port,
+                    self.host,
+                    self.port,
+                    f"error={exc}"
+                )
+            )
+
         finally:
-            writer.close()
-            await writer.wait_closed()
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except (ConnectionResetError, BrokenPipeError):
+                pass
 
     async def handle_http_request(self, request):
-        peername = request.transport.get_extra_info('peername')
-        event = log_event("HTTP_REQUEST", peername[0], peername[1], self.host, request.url.port)
-        logging.info(event)
-        self.new_connections.append(event)
+        peername = request.transport.get_extra_info("peername")
+        client_ip, client_port = (
+            peername if peername else ("unknown", 0)
+        )
 
-        if 'Authorization' in request.headers:
-            auth_header = request.headers['Authorization']
-            if auth_header.startswith('NTLM '):
-                ntlm_data = base64.b64decode(auth_header[5:])
-                event = log_event("NTLM_AUTH_ATTEMPT", peername[0], peername[1], self.host, request.url.port)
-                logging.info(f"{event} ntlm_data={ntlm_data.hex()}")
-                
-                
-                if len(ntlm_data) > 10:  
-                    
-                    response = web.Response(text=self.get_login_page_html(), content_type='text/html')
-                    response.headers['Server'] = self.server_header
-                    return response
-                else:
-                    
-                    challenge = self.create_ntlm_challenge()
-                    response = web.Response(status=401, headers={'WWW-Authenticate': f'NTLM {base64.b64encode(challenge).decode()}'})
-                    response.headers['Server'] = self.server_header
-                    return response
-        
-        
-        response = web.Response(status=401, headers={'WWW-Authenticate': 'NTLM'})
-        response.headers['Server'] = self.server_header
+        logging.info(
+            log_event(
+                "HTTP_REQUEST",
+                client_ip,
+                client_port,
+                self.host,
+                self.port,
+                f"method={request.method} path={request.path_qs}"
+            )
+        )
+
+        self.new_connections.append(
+            log_event(
+                "HTTP_REQUEST",
+                client_ip,
+                client_port,
+                self.host,
+                self.port,
+                f"method={request.method} path={request.path_qs}"
+            )
+        )
+
+
+        if request.method == "OPTIONS":
+            return web.Response(
+                status=200,
+                headers={
+                    "Server": self.server_header,
+                    "Allow": "GET, HEAD, POST, OPTIONS",
+                    "Cache-Control": "no-store"
+                }
+            )
+
+        if request.method not in ("GET", "HEAD", "POST"):
+            return web.Response(
+                status=405,
+                text="Method Not Allowed",
+                headers={
+                    "Server": self.server_header,
+                    "Allow": "GET, HEAD, POST, OPTIONS",
+                    "Cache-Control": "no-store"
+                }
+            )
+
+        if request.method == "TRACE":
+            return web.Response(
+                status=405,
+                text="Method Not Allowed",
+                headers={
+                    "Server": self.server_header,
+                    "Allow": "GET, HEAD, POST, OPTIONS",
+                    "Cache-Control": "no-store"
+                }
+            )
+
+        # if request.path == "/":
+        #     return self.html_response(
+        #         self.get_login_page_html()
+        #     )
+
+        if request.path in ("/", "/login.html"):
+            return self.html_response(
+                self.get_login_page_html()
+            )
+
+        if request.path == "/login":
+            if request.method != "POST":
+                raise web.HTTPFound("/")
+
+            try:
+                form = await request.post()
+            except Exception as exc:
+                logging.warning(
+                    log_event(
+                        "VBEM_LOGIN_PARSE_ERROR",
+                        client_ip,
+                        client_port,
+                        self.host,
+                        self.port,
+                        f"error={exc}"
+                    )
+                )
+                return self.html_response(
+                    self.get_login_page_html(
+                        "Unable to process login request."
+                    ),
+                    status=400
+                )
+
+            username = str(
+                form.get("username", "")
+            ).strip()
+
+            password = str(
+                form.get("password", "")
+            )
+
+            logging.warning(
+                log_event(
+                    "VBEM_LOGIN_ATTEMPT",
+                    client_ip,
+                    client_port,
+                    self.host,
+                    self.port,
+                    f"username={username or '<empty>'}"
+                )
+            )
+
+            # if (
+            #     username == VBEM_DECOY_USERNAME
+            #     and password == VBEM_DECOY_PASSWORD
+            # ):
+            #     logging.warning(
+            #         log_event(
+            #             "VBEM_LOGIN_SUCCESS",
+            #             client_ip,
+            #             client_port,
+            #             self.host,
+            #             self.port,
+            #             f"username={username}"
+            #         )
+            #     )
+
+            #     response = self.html_response(
+            #         self.get_dashboard_html(username)
+            #     )
+
+            #     # Lightweight decoy session cookie. This is not used as a
+            #     # privileged security boundary; it only makes navigation look
+            #     # natural inside the isolated honeypot.
+            #     response.set_cookie(
+            #         "vbem_session",
+            #         "authenticated",
+            #         httponly=True,
+            #         samesite="Lax"
+            #     )
+
+            #     return response
+
+            if (
+                username == VBEM_DECOY_USERNAME
+                and password == VBEM_DECOY_PASSWORD
+            ):
+                logging.warning(
+                    log_event(
+                        "VBEM_LOGIN_SUCCESS",
+                        client_ip,
+                        client_port,
+                        self.host,
+                        self.port,
+                        f"username={username}"
+                    )
+                )
+
+                # response = web.HTTPFound("/dashboard")
+                response = web.HTTPFound(
+                    "/dashboard",
+                    headers={
+                        "Server": self.server_header,
+                        "Cache-Control": "no-store"
+                    }
+                )
+
+                response.set_cookie(
+                    "vbem_session",
+                    "authenticated",
+                    httponly=True,
+                    secure=True,
+                    samesite="Lax",
+                    path="/"
+                )
+
+                return response
+
+            logging.warning(
+                log_event(
+                    "VBEM_LOGIN_FAILED",
+                    client_ip,
+                    client_port,
+                    self.host,
+                    self.port,
+                    f"username={username or '<empty>'}"
+                )
+            )
+
+            return self.html_response(
+                self.get_login_page_html(
+                    "The user name or password is incorrect."
+                ),
+                status=401
+            )
+
+        # if request.path == "/dashboard":
+        #     if request.cookies.get(
+        #         "vbem_session"
+        #     ) != "authenticated":
+        #         raise web.HTTPFound("/")
+
+        if request.path == "/dashboard":
+            if request.cookies.get(
+                "vbem_session"
+            ) != "authenticated":
+                raise web.HTTPFound(
+                    "/",
+                    headers={
+                        "Server": self.server_header,
+                        "Cache-Control": "no-store"
+                    }
+                )
+
+            return self.html_response(
+                self.get_dashboard_html(
+                    VBEM_DECOY_USERNAME
+                )
+            )
+
+        # if request.path == "/logout":
+        #     response = web.HTTPFound("/")
+        #     response.del_cookie("vbem_session")
+        #     return response
+
+
+        if request.path == "/logout":
+            response = web.HTTPFound(
+                "/",
+                headers={
+                    "Server": self.server_header,
+                    "Cache-Control": "no-store"
+                }
+            )
+
+            response.del_cookie(
+                "vbem_session",
+                path="/"
+            )
+
+            return response
+
+        if request.path == "/style.css":
+            css_path = os.path.join(
+                TEMPLATE_DIR,
+                "style.css"
+            )
+
+            try:
+                # return web.FileResponse(
+                #     css_path,
+                #     headers={
+                #         "Content-Type": "text/css"
+                #     }
+                # )
+                return web.FileResponse(
+                    css_path,
+                    headers={
+                        "Content-Type": "text/css",
+                        "Server": self.server_header,
+                        "Cache-Control": "no-store"
+                    }
+                )
+            except OSError as exc:
+                logging.error(
+                    f"VBEM_STATIC_ERROR file={css_path} error={exc}"
+                )
+                raise web.HTTPNotFound()
+
+        if request.path == "/dashboard.css":
+            css_path = os.path.join(
+                TEMPLATE_DIR,
+                "dashboard.css"
+            )
+
+            try:
+                # return web.FileResponse(
+                #     css_path,
+                #     headers={
+                #         "Content-Type": "text/css"
+                #     }
+                # )
+                return web.FileResponse(
+                    css_path,
+                    headers={
+                        "Content-Type": "text/css",
+                        "Server": self.server_header,
+                        "Cache-Control": "no-store"
+                    }
+                )
+            except OSError as exc:
+                logging.error(
+                    f"VBEM_STATIC_ERROR file={css_path} error={exc}"
+                )
+                raise web.HTTPNotFound()
+
+        # raise web.HTTPNotFound(
+        #     text="404 - Resource not found"
+        # )
+
+        raise web.HTTPNotFound(
+            text="404 - Resource not found",
+            headers={
+                "Server": self.server_header,
+                "Cache-Control": "no-store"
+            }
+        )
+
+
+
+    def html_response(self, html, status=200):
+        response = web.Response(
+            text=html,
+            status=status,
+            content_type="text/html"
+        )
+        response.headers["Server"] = self.server_header
+        response.headers["Cache-Control"] = "no-store"
         return response
 
-    def create_ntlm_challenge(self):
-        
-        challenge = b'NTLMSSP\x00'  
-        challenge += struct.pack('<I', 2)  
-        challenge += struct.pack('<H', 0)  
-        challenge += struct.pack('<H', 0)  
-        challenge += struct.pack('<I', 0)  
-        challenge += b'\x01\x02\x81\x00'  
-        challenge += os.urandom(8)  
-        challenge += b'\x00' * 8  
-        return challenge
+    def get_login_page_html(self, error_message=""):
+        template = load_html_template(LOGIN_TEMPLATE)
 
-    def get_login_page_html(self):
-        return '''
-        <!DOCTYPE html>
-        <html lang="en">
-        <head>
-            <meta charset="UTF-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <title>Veeam Backup Enterprise Manager</title>
-            <style>
-                body {
-                    background-color: #00543d;
-                    margin: 0;
-                    padding: 0;
-                    height: 100vh;
-                    width: 100vw;
-                }
-            </style>
-        </head>
-        <body>
-        </body>
-        </html>
-        '''
+        error_html = ""
+        if error_message:
+            error_html = (
+                '<div class="error">'
+                + html.escape(error_message)
+                + "</div>"
+            )
+
+        return template.replace(
+            "{{ERROR_HTML}}",
+            error_html
+        )
+
+    def get_dashboard_html(self, username):
+        template = load_html_template(
+            DASHBOARD_TEMPLATE
+        )
+
+        return template.replace(
+            "{{USERNAME}}",
+            html.escape(username)
+        )
+
+    def create_ntlm_challenge(self):
+        # Minimal simulated NTLM Type-2 challenge. It is never relayed to an
+        # upstream service and is used only to make the decoy handshake coherent.
+        signature = b"NTLMSSP\\x00"
+        message_type = struct.pack("<I", 2)
+
+        target_name = b""
+        target_name_fields = struct.pack("<HHI", 0, 0, 0)
+
+        negotiate_flags = struct.pack("<I", 0x00818201)
+        server_challenge = os.urandom(8)
+        reserved = b"\\x00" * 8
+        target_info_fields = struct.pack("<HHI", 0, 0, 0)
+
+        return (
+            signature
+            + message_type
+            + target_name_fields
+            + negotiate_flags
+            + server_challenge
+            + reserved
+            + target_info_fields
+            + target_name
+        )
 
 def generate_self_signed_cert(server_name):
     key = rsa.generate_private_key(
@@ -254,9 +701,9 @@ def generate_self_signed_cert(server_name):
     ).serial_number(
         x509.random_serial_number()
     ).not_valid_before(
-        datetime.datetime.utcnow()
+        datetime.datetime.now(datetime.timezone.utc)
     ).not_valid_after(
-        datetime.datetime.utcnow() + datetime.timedelta(days=3650)
+        datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=365)
     ).add_extension(
         x509.SubjectAlternativeName([x509.DNSName(server_name)]),
         critical=False,
@@ -268,24 +715,24 @@ def generate_self_signed_cert(server_name):
         format=serialization.PrivateFormat.TraditionalOpenSSL,
         encryption_algorithm=serialization.NoEncryption()
     )
-    
+
     return cert_pem, key_pem
 
 async def start_server(host, port, server_name, server_header):
     honeypot = VBEMHoneypot(host, port, server_name, server_header)
     server = None
-    
+
     if port in VBEM_PORTS["tcp"]:
         server = await asyncio.start_server(honeypot.handle_tcp_client, host, port)
         logging.info(f'TCP server started on {host}:{port}')
     elif port in VBEM_PORTS["http"] or port in VBEM_PORTS["https"]:
         app = web.Application()
         app.router.add_route('*', '/{tail:.*}', honeypot.handle_http_request)
-        
+
         if port in VBEM_PORTS["https"]:
             cert_pem, key_pem = generate_self_signed_cert(server_name)
-            
-            
+
+
             with tempfile.NamedTemporaryFile(delete=False, mode='wb') as cert_file, \
                  tempfile.NamedTemporaryFile(delete=False, mode='wb') as key_file:
                 cert_file.write(cert_pem)
@@ -300,41 +747,69 @@ async def start_server(host, port, server_name, server_header):
                 await runner.setup()
                 site = web.TCPSite(runner, host, port, ssl_context=ssl_context)
             finally:
-                
+
                 os.unlink(cert_file_name)
                 os.unlink(key_file_name)
         else:
             runner = web.AppRunner(app)
             await runner.setup()
             site = web.TCPSite(runner, host, port)
-        
+
         await site.start()
         server = site
         logging.info(f'{"HTTPS" if port in VBEM_PORTS["https"] else "HTTP"} server started on {host}:{port}')
     else:
         logging.error(f"Unknown port type: {port}")
-    
+
     return server
 
 async def start_honeypot(interfaces, server_name, server_header):
-    tasks = []
+    servers = []
     honeypot_ips = set()
+
     for interface in interfaces:
         ip = get_interface_ip(interface)
+
         if ip is None:
-            logging.error(f"Could not get IP address for interface {interface}")
+            logging.error(
+                f"Could not get IP address for interface {interface}"
+            )
             continue
+
         honeypot_ips.add(ip)
+
         for port_list in VBEM_PORTS.values():
             for port in port_list:
-                task = asyncio.create_task(start_server(ip, port, server_name, server_header))
-                tasks.append(task)
-    
-    
+                try:
+                    server = await start_server(
+                        ip,
+                        port,
+                        server_name,
+                        server_header
+                    )
+                    if server is not None:
+                        servers.append(server)
+                except OSError as exc:
+                    logging.error(
+                        f"VBEM_BIND_ERROR address={ip}:{port} error={exc}"
+                    )
+                except Exception as exc:
+                    logging.error(
+                        f"VBEM_START_ERROR address={ip}:{port} error={exc}"
+                    )
+                    logging.error(traceback.format_exc())
+
+    if not servers:
+        raise RuntimeError(
+            "VBEM honeypot could not bind any configured port"
+        )
+
     syn_scanner = SYNScanner(honeypot_ips, interfaces)
+    syn_scanner.daemon = True
     syn_scanner.start()
-    
-    return tasks, syn_scanner
+
+    return servers, syn_scanner
+
 
 def send_email(config):
     if not config.get('Enabled', 'No').lower() == 'yes':
@@ -351,7 +826,7 @@ def send_email(config):
     table.field_names = ["Timestamp", "Event Type", "Source", "Destination"]
     table.align = "l"
     table.max_width = 30
-    
+
     for connection in new_connections:
         try:
             parts = connection.split()
@@ -359,12 +834,12 @@ def send_email(config):
             event_type = parts[1]
             source = parts[2].split('=')[1]
             destination = parts[3].split('=')[1]
-            
+
             table.add_row([timestamp, event_type, source, destination])
         except Exception as e:
             logging.error(f"Error processing connection: {str(e)}. Connection data: {connection[:50]}")
             table.add_row(["Error", "Processing Error", str(e), connection[:50]])
-    
+
     body = f"New connections and events in the last 5 minutes:\n\n{table}\n\nTotal events: {len(new_connections)}"
     msg.attach(MIMEText(body, 'plain', 'utf-8'))
 
@@ -383,17 +858,17 @@ def send_email(config):
 async def email_summary(config):
     global new_connections
     while running:
-        await asyncio.sleep(300)  
+        await asyncio.sleep(300)
         if new_connections:
             logging.info(f"Events received in the last 5 minutes: {len(new_connections)}")
             if config.get('Enabled', 'No').lower() == 'yes':
                 if send_email(config):
-                    new_connections.clear()  
+                    new_connections.clear()
                 else:
                     logging.error("Failed to send email summary. Please check your SMTP configuration in /etc/hnp/config.")
             else:
                 logging.info("Email sending is disabled. Skipping email summary.")
-                new_connections.clear()  
+                new_connections.clear()
         else:
             logging.info("No new events to report")
 
@@ -403,19 +878,31 @@ async def monitor_resources():
         mem_percent = psutil.virtual_memory().percent
         if cpu_percent > 80 or mem_percent > 80:
             logging.warning(f"High resource usage: CPU {cpu_percent}%, RAM {mem_percent}%")
-        await asyncio.sleep(60)  
+        await asyncio.sleep(60)
 
 def get_interface_ip(interface):
     try:
-        return netifaces.ifaddresses(interface)[netifaces.AF_INET][0]['addr']
+        addresses = netifaces.ifaddresses(interface)
+
+        for entry in addresses.get(netifaces.AF_INET, []):
+            ip = entry.get("addr")
+            if ip and not ip.startswith("127."):
+                return ip
+
     except (ValueError, KeyError, IndexError):
         return None
+    except Exception as exc:
+        logging.error(
+            f"Could not get IP address for {interface}: {exc}"
+        )
+
+    return None
 
 def verify_config(config):
     required_sections = ['Email', 'VBEM']
     required_email_keys = ['smtp_server', 'smtp_port', 'smtp_username', 'smtp_password', 'from_email', 'to_email', 'Enabled']
     required_vbem_keys = ['interfaces', 'server_name', 'server_header']
-    
+
     missing = []
 
     for section in required_sections:
@@ -435,13 +922,13 @@ def verify_config(config):
 def load_config():
     config = configparser.ConfigParser()
     config.read('/etc/hnp/config')
-    
+
     missing = verify_config(config)
     if missing:
         error_msg = "The configuration file /etc/hnp/config is not properly configured. The following elements are missing:\n"
         error_msg += "\n".join(missing)
         raise ConfigError(error_msg)
-    
+
     return config
 
 class ConfigError(Exception):
@@ -449,39 +936,99 @@ class ConfigError(Exception):
 
 async def main():
     global running
+
     try:
         config = load_config()
-    except ConfigError as e:
-        logging.error(str(e))
-        logging.error("The VBEM honeypot cannot start due to configuration errors.")
+    except ConfigError as exc:
+        logging.error(str(exc))
+        logging.error(
+            "The VBEM honeypot cannot start due to configuration errors."
+        )
         return
 
-    vbem_config = config['VBEM']
-    interfaces = vbem_config.get('interfaces').split(',')
-    server_name = vbem_config.get('server_name')
-    server_header = vbem_config.get('server_header')
+    vbem_config = config["VBEM"]
 
-    logging.info(f"Starting VBEM honeypot on interfaces: {', '.join(interfaces)}")
+    interfaces = [
+        i.strip()
+        for i in vbem_config.get("interfaces", "").split(",")
+        if i.strip()
+    ]
+
+    server_name = vbem_config.get(
+        "server_name",
+        "VEEAM-SERVER"
+    )
+    server_header = vbem_config.get(
+        "server_header",
+        "Microsoft-IIS/10.0"
+    )
+
+    logging.info(
+        f"Starting VBEM honeypot on interfaces: "
+        f"{', '.join(interfaces)}"
+    )
     logging.info(f"Server name: {server_name}")
     logging.info(f"Server header: {server_header}")
+    logging.info(
+        f"VBEM ports tcp={VBEM_PORTS['tcp']} "
+        f"http={VBEM_PORTS['http']} "
+        f"https={VBEM_PORTS['https']}"
+    )
+    logging.info(
+        f"VBEM decoy username loaded: {VBEM_DECOY_USERNAME}"
+    )
 
-    tasks, syn_scanner = await start_honeypot(interfaces, server_name, server_header)
-    
-    email_task = asyncio.create_task(email_summary(config['Email']))
-    monitor_task = asyncio.create_task(monitor_resources())
+    servers = []
+    syn_scanner = None
+    email_task = None
+    monitor_task = None
 
     try:
-        await asyncio.gather(*tasks, email_task, monitor_task)
+        servers, syn_scanner = await start_honeypot(
+            interfaces,
+            server_name,
+            server_header
+        )
+
+        email_task = asyncio.create_task(
+            email_summary(config["Email"])
+        )
+        monitor_task = asyncio.create_task(
+            monitor_resources()
+        )
+
+        # TCP asyncio.Server and aiohttp sites are already running after
+        # start_server(). Keep the process alive until it is cancelled.
+        await asyncio.Event().wait()
+
     except asyncio.CancelledError:
         pass
+    except Exception as exc:
+        logging.error(f"VBEM_MAIN_ERROR error={exc}")
+        logging.error(traceback.format_exc())
+
     finally:
         running = False
-        for task in tasks:
-            task.cancel()
-        email_task.cancel()
-        monitor_task.cancel()
-        syn_scanner.stop()
-        syn_scanner.join()
+
+        for task in (email_task, monitor_task):
+            if task is not None:
+                task.cancel()
+
+        for server in servers:
+            try:
+                if isinstance(server, asyncio.AbstractServer):
+                    server.close()
+                    await server.wait_closed()
+                elif hasattr(server, "stop"):
+                    await server.stop()
+            except Exception as exc:
+                logging.warning(
+                    f"Error stopping VBEM listener: {exc}"
+                )
+
+        if syn_scanner is not None:
+            syn_scanner.stop()
+            syn_scanner.join(timeout=2)
 
     logging.info("VBEM honeypot stopped.")
 
